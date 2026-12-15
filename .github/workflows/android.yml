@@ -14,9 +14,8 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Inspect repository and build libdoorstop.so (arm64-v8a)
+      - name: Build and locate libdoorstop.so (arm64-v8a)
         run: |
-          ls -la
           NDK_PATH=${ANDROID_NDK_LATEST_HOME}
           if [ -f "xmake.lua" ]; then
             curl -fsSL https://xmake.io/shget.text | bash
@@ -25,14 +24,19 @@ jobs:
             xmake -y
           elif [ -f "Makefile" ]; then
             make ARCH=arm64 NDK="$NDK_PATH"
-          else
-            echo "No se encontró xmake.lua ni Makefile en la raíz."
+          fi
+          echo "Archivos .so generados:"
+          find . -iname "*.so"
+          SO_FILE=$(find . -iname "*doorstop*.so" | head -n 1)
+          if [ -z "$SO_FILE" ]; then
+            echo "No se generó ningún archivo doorstop .so"
             exit 1
           fi
+          cp "$SO_FILE" ./libdoorstop.so
 
       - name: Upload libdoorstop.so
         uses: actions/upload-artifact@v4
         with:
           name: libdoorstop-arm64
-          path: "**/libdoorstop.so"
+          path: libdoorstop.so
           
