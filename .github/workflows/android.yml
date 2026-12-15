@@ -18,8 +18,7 @@ jobs:
         run: |
           NDK_PATH=${ANDROID_NDK_LATEST_HOME}
           sed -i 's/"linux"/"android", "linux"/g' xmake.lua
-          sed -i 's/"pthread"//g' xmake.lua
-          cat xmake.lua
+          sed -i 's/"x86", "x64"/"arm64-v8a"/g' xmake.lua
           curl -fsSL https://xmake.io/shget.text | bash
           export PATH="$HOME/.local/bin:$PATH"
           xmake f -p android -a arm64-v8a --ndk="$NDK_PATH" -m release -y
