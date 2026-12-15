@@ -14,22 +14,19 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Build and locate libdoorstop.so (arm64-v8a)
+      - name: Patch xmake.lua and build libdoorstop.so (arm64-v8a)
         run: |
           NDK_PATH=${ANDROID_NDK_LATEST_HOME}
-          if [ -f "xmake.lua" ]; then
-            curl -fsSL https://xmake.io/shget.text | bash
-            export PATH="$HOME/.local/bin:$PATH"
-            xmake f -p android -a arm64-v8a --ndk="$NDK_PATH" -m release -y
-            xmake -y
-          elif [ -f "Makefile" ]; then
-            make ARCH=arm64 NDK="$NDK_PATH"
-          fi
-          echo "Archivos .so generados:"
-          find . -iname "*.so"
-          SO_FILE=$(find . -iname "*doorstop*.so" | head -n 1)
+          sed -i 's/"linux"/"android", "linux"/g' xmake.lua
+          sed -i 's/"pthread"//g' xmake.lua
+          cat xmake.lua
+          curl -fsSL https://xmake.io/shget.text | bash
+          export PATH="$HOME/.local/bin:$PATH"
+          xmake f -p android -a arm64-v8a --ndk="$NDK_PATH" -m release -y
+          xmake -v -y
+          SO_FILE=$(find build -iname "*.so" | head -n 1)
           if [ -z "$SO_FILE" ]; then
-            echo "No se generó ningún archivo doorstop .so"
+            echo "No se generó ningún archivo .so"
             exit 1
           fi
           cp "$SO_FILE" ./libdoorstop.so
