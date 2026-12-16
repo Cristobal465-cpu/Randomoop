@@ -19,9 +19,10 @@ jobs:
           NDK_PATH=${ANDROID_NDK_LATEST_HOME}
           sed -i 's/"linux"/"android", "linux"/g' xmake.lua
           sed -i 's/"x86", "x64"/"arm64-v8a"/g' xmake.lua
+          sed -i 's/fopen64/fopen/g' src/nix/*.c
           curl -fsSL https://xmake.io/shget.text | bash
           export PATH="$HOME/.local/bin:$PATH"
-          xmake f -p android -a arm64-v8a --ndk="$NDK_PATH" -m release -y
+          xmake f -p android -a arm64-v8a --ndk="$NDK_PATH" --ndk_sdkver=24 -m release -y
           xmake -v -y
           SO_FILE=$(find build -iname "*.so" | head -n 1)
           if [ -z "$SO_FILE" ]; then
@@ -35,4 +36,3 @@ jobs:
         with:
           name: libdoorstop-arm64
           path: libdoorstop.so
-          
