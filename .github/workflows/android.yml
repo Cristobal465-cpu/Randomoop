@@ -9,27 +9,205 @@ jobs:
   build-android:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Patch xmake.lua and build libdoorstop.so (arm64-v8a)
+      - name: Write Android Doorstop source
         run: |
-          NDK_PATH=${ANDROID_NDK_LATEST_HOME}
-          sed -i 's/"linux"/"android", "linux"/g' xmake.lua
-          sed -i 's/"x86", "x64"/"arm64-v8a"/g' xmake.lua
-          sed -i 's/fopen64(/fopen(/g' src/nix/*.c
-          curl -fsSL https://xmake.io/shget.text | bash
-          export PATH="$HOME/.local/bin:$PATH"
-          xmake f -p android -a arm64-v8a --ndk="$NDK_PATH" --ndk_sdkver=24 -m release -y
-          xmake -v -y
-          SO_FILE=$(find build -iname "*.so" | head -n 1)
-          if [ -z "$SO_FILE" ]; then
-            echo "No se generó ningún archivo .so"
-            exit 1
-          fi
-          cp "$SO_FILE" ./libdoorstop.so
+          cat << 'EOF' > android_doorstop.cpp
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <android/log.h>
+          #include <unistd.h>
+          #include <dirent.h>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <string>
+          #include <fstream>
+
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "Doorstop", __VA_ARGS__)
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "Doorstop", __VA_ARGS__)
+
+          typedef int (*DobbyHook_fn)(void* address, void* replace_call, void** origin_call);
+          typedef int (*coreclr_initialize_fn)(const char*, const char*, int, const char**, const char**, void**, unsigned int*);
+          typedef int (*coreclr_create_delegate_fn)(void*, unsigned int, const char*, const char*, const char*, void**);
+          typedef int (*il2cpp_init_fn)(const char*);
+          typedef void* (*dlopen_fn)(const char*, int);
+          typedef void* (*android_dlopen_ext_fn)(const char*, int, const void*);
+          typedef void (*doorstop_start_fn)();
+
+          static DobbyHook_fn pDobbyHook = nullptr;
+          static dlopen_fn orig_dlopen = nullptr;
+          static android_dlopen_ext_fn orig_android_dlopen_ext = nullptr;
+          static il2cpp_init_fn orig_il2cpp_init = nullptr;
+          static bool initialized = false;
+          static bool il2cpp_hooked = false;
+
+          static std::string g_files_dir;
+          static bool g_enabled = true;
+          static bool g_redirect_log = false;
+          static std::string g_target_assembly = "BepInEx/core/BepInEx.Unity.IL2CPP.dll";
+          static std::string g_coreclr_path = "libcoreclr.so";
+          static std::string g_corlib_dir = "dotnet";
+
+          static std::string trim(const std::string& s) {
+              size_t a = s.find_first_not_of(" \t\r\n");
+              if (a == std::string::npos) return "";
+              size_t b = s.find_last_not_of(" \t\r\n");
+              return s.substr(a, b - a + 1);
+          }
+
+          static void parse_config(const std::string& path) {
+              std::ifstream f(path);
+              if (!f.is_open()) return;
+              std::string line;
+              while (std::getline(f, line)) {
+                  line = trim(line);
+                  if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
+                  size_t eq = line.find('=');
+                  if (eq == std::string::npos) continue;
+                  std::string k = trim(line.substr(0, eq));
+                  std::string v = trim(line.substr(eq + 1));
+                  if (k == "enabled") g_enabled = (v == "true" || v == "1");
+                  else if (k == "redirect_output_log") g_redirect_log = (v == "true" || v == "1");
+                  else if (k == "target_assembly") g_target_assembly = v;
+                  else if (k == "coreclr_path") g_coreclr_path = v;
+                  else if (k == "corlib_dir") g_corlib_dir = v;
+              }
+          }
+
+          static void collect_dlls(const std::string& dir, std::string& tpa) {
+              DIR* d = opendir(dir.c_str());
+              if (!d) return;
+              struct dirent* ent;
+              while ((ent = readdir(d)) != nullptr) {
+                  std::string name = ent->d_name;
+                  if (name.size() > 4 && name.substr(name.size() - 4) == ".dll") {
+                      if (!tpa.empty()) tpa += ":";
+                      tpa += dir + "/" + name;
+                  }
+              }
+              closedir(d);
+          }
+
+          static void start_coreclr() {
+              if (initialized) return;
+              initialized = true;
+
+              chdir(g_files_dir.c_str());
+              if (g_redirect_log) {
+                  freopen((g_files_dir + "/doorstop_stdout.log").c_str(), "w", stdout);
+                  freopen((g_files_dir + "/doorstop_stderr.log").c_str(), "w", stderr);
+              }
+
+              void* coreclr = orig_dlopen ? orig_dlopen(g_coreclr_path.c_str(), RTLD_NOW | RTLD_GLOBAL)
+                                          : dlopen(g_coreclr_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+              if (!coreclr) {
+                  LOGE("No se pudo cargar %s: %s", g_coreclr_path.c_str(), dlerror());
+                  return;
+              }
+
+              auto init_fn = (coreclr_initialize_fn)dlsym(coreclr, "coreclr_initialize");
+              auto delegate_fn = (coreclr_create_delegate_fn)dlsym(coreclr, "coreclr_create_delegate");
+              if (!init_fn || !delegate_fn) {
+                  LOGE("Faltan simbolos en libcoreclr.so");
+                  return;
+              }
+
+              std::string corlib_full = g_files_dir + "/" + g_corlib_dir;
+              std::string target_full = g_files_dir + "/" + g_target_assembly;
+              std::string target_dir = target_full.substr(0, target_full.find_last_of('/'));
+
+              std::string tpa;
+              collect_dlls(corlib_full, tpa);
+              collect_dlls(target_dir, tpa);
+
+              std::string app_paths = corlib_full + ":" + target_dir;
+              const char* keys[] = { "TRUSTED_PLATFORM_ASSEMBLIES", "APP_PATHS", "NATIVE_DLL_SEARCH_DIRECTORIES" };
+              const char* vals[] = { tpa.c_str(), app_paths.c_str(), app_paths.c_str() };
+
+              void* host = nullptr;
+              unsigned int domain_id = 0;
+              int rc = init_fn(target_full.c_str(), "DoorstopDomain", 3, keys, vals, &host, &domain_id);
+              if (rc < 0) {
+                  LOGE("coreclr_initialize fallo: 0x%x", rc);
+                  return;
+              }
+
+              std::string asm_name = g_target_assembly.substr(g_target_assembly.find_last_of('/') + 1);
+              if (asm_name.size() > 4) asm_name = asm_name.substr(0, asm_name.size() - 4);
+
+              doorstop_start_fn start_fn = nullptr;
+              rc = delegate_fn(host, domain_id, asm_name.c_str(), "Doorstop.Entrypoint", "Start", (void**)&start_fn);
+              if (rc < 0 || !start_fn) {
+                  LOGE("coreclr_create_delegate fallo: 0x%x", rc);
+                  return;
+              }
+
+              LOGI("Ejecutando Doorstop.Entrypoint:Start()");
+              start_fn();
+          }
+
+          static int hook_il2cpp_init(const char* domain_name) {
+              start_coreclr();
+              return orig_il2cpp_init(domain_name);
+          }
+
+          static void try_hook_il2cpp(void* handle, const char* filename) {
+              if (il2cpp_hooked || !handle || !filename) return;
+              if (strstr(filename, "libil2cpp.so") != nullptr) {
+                  void* sym = dlsym(handle, "il2cpp_init");
+                  if (sym && pDobbyHook) {
+                      il2cpp_hooked = true;
+                      pDobbyHook(sym, (void*)hook_il2cpp_init, (void**)&orig_il2cpp_init);
+                      LOGI("il2cpp_init enganchado correctamente");
+                  }
+              }
+          }
+
+          static void* hook_dlopen(const char* filename, int flag) {
+              void* h = orig_dlopen(filename, flag);
+              try_hook_il2cpp(h, filename);
+              return h;
+          }
+
+          static void* hook_android_dlopen_ext(const char* filename, int flag, const void* extinfo) {
+              void* h = orig_android_dlopen_ext(filename, flag, extinfo);
+              try_hook_il2cpp(h, filename);
+              return h;
+          }
+
+          extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+              char pkg[256] = {0};
+              FILE* f = fopen("/proc/self/cmdline", "r");
+              if (f) {
+                  fread(pkg, 1, sizeof(pkg) - 1, f);
+                  fclose(f);
+              }
+              g_files_dir = std::string("/storage/emulated/0/Android/data/") + pkg + "/files";
+              parse_config(g_files_dir + "/doorstop_config.ini");
+              if (!g_enabled) return JNI_VERSION_1_6;
+
+              void* dobby = dlopen("libdobby.so", RTLD_NOW);
+              if (!dobby) {
+                  LOGE("No se encontro libdobby.so");
+                  return JNI_VERSION_1_6;
+              }
+              pDobbyHook = (DobbyHook_fn)dlsym(dobby, "DobbyHook");
+              if (!pDobbyHook) return JNI_VERSION_1_6;
+
+              void* sym_dlopen = dlsym(RTLD_DEFAULT, "dlopen");
+              void* sym_ext = dlsym(RTLD_DEFAULT, "android_dlopen_ext");
+              if (sym_dlopen) pDobbyHook(sym_dlopen, (void*)hook_dlopen, (void**)&orig_dlopen);
+              if (sym_ext) pDobbyHook(sym_ext, (void*)hook_android_dlopen_ext, (void**)&orig_android_dlopen_ext);
+
+              LOGI("Doorstop Android inicializado en %s", g_files_dir.c_str());
+              return JNI_VERSION_1_6;
+          }
+          EOF
+
+      - name: Compile libdoorstop.so (arm64-v8a)
+        run: |
+          CLANG="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
+          "$CLANG" -shared -fPIC -O2 -std=c++17 android_doorstop.cpp -o libdoorstop.so -llog -ldl
 
       - name: Upload libdoorstop.so
         uses: actions/upload-artifact@v4
