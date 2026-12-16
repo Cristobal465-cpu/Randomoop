@@ -30,16 +30,11 @@ jobs:
           typedef int (*coreclr_initialize_fn)(const char*, const char*, int, const char**, const char**, void**, unsigned int*);
           typedef int (*coreclr_create_delegate_fn)(void*, unsigned int, const char*, const char*, const char*, void**);
           typedef int (*il2cpp_init_fn)(const char*);
-          typedef void* (*dlopen_fn)(const char*, int);
-          typedef void* (*android_dlopen_ext_fn)(const char*, int, const void*);
           typedef void (*doorstop_start_fn)();
 
           static DobbyHook_fn pDobbyHook = nullptr;
-          static dlopen_fn orig_dlopen = nullptr;
-          static android_dlopen_ext_fn orig_android_dlopen_ext = nullptr;
           static il2cpp_init_fn orig_il2cpp_init = nullptr;
           static bool initialized = false;
-          static bool il2cpp_hooked = false;
 
           static std::string g_files_dir;
           static bool g_enabled = true;
@@ -98,8 +93,7 @@ jobs:
                   freopen((g_files_dir + "/doorstop_stderr.log").c_str(), "w", stderr);
               }
 
-              void* coreclr = orig_dlopen ? orig_dlopen(g_coreclr_path.c_str(), RTLD_NOW | RTLD_GLOBAL)
-                                          : dlopen(g_coreclr_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+              void* coreclr = dlopen(g_coreclr_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
               if (!coreclr) {
                   LOGE("No se pudo cargar %s: %s", g_coreclr_path.c_str(), dlerror());
                   return;
@@ -151,30 +145,6 @@ jobs:
               return orig_il2cpp_init(domain_name);
           }
 
-          static void try_hook_il2cpp(void* handle, const char* filename) {
-              if (il2cpp_hooked || !handle || !filename) return;
-              if (strstr(filename, "libil2cpp.so") != nullptr) {
-                  void* sym = dlsym(handle, "il2cpp_init");
-                  if (sym && pDobbyHook) {
-                      il2cpp_hooked = true;
-                      pDobbyHook(sym, (void*)hook_il2cpp_init, (void**)&orig_il2cpp_init);
-                      LOGI("il2cpp_init enganchado correctamente");
-                  }
-              }
-          }
-
-          static void* hook_dlopen(const char* filename, int flag) {
-              void* h = orig_dlopen(filename, flag);
-              try_hook_il2cpp(h, filename);
-              return h;
-          }
-
-          static void* hook_android_dlopen_ext(const char* filename, int flag, const void* extinfo) {
-              void* h = orig_android_dlopen_ext(filename, flag, extinfo);
-              try_hook_il2cpp(h, filename);
-              return h;
-          }
-
           extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
               char pkg[256] = {0};
               FILE* f = fopen("/proc/self/cmdline", "r");
@@ -194,12 +164,16 @@ jobs:
               pDobbyHook = (DobbyHook_fn)dlsym(dobby, "DobbyHook");
               if (!pDobbyHook) return JNI_VERSION_1_6;
 
-              void* sym_dlopen = dlsym(RTLD_DEFAULT, "dlopen");
-              void* sym_ext = dlsym(RTLD_DEFAULT, "android_dlopen_ext");
-              if (sym_dlopen) pDobbyHook(sym_dlopen, (void*)hook_dlopen, (void**)&orig_dlopen);
-              if (sym_ext) pDobbyHook(sym_ext, (void*)hook_android_dlopen_ext, (void**)&orig_android_dlopen_ext);
-
-              LOGI("Doorstop Android inicializado en %s", g_files_dir.c_str());
+              void* il2cpp = dlopen("libil2cpp.so", RTLD_NOW | RTLD_GLOBAL);
+              if (!il2cpp) {
+                  LOGE("No se pudo cargar libil2cpp.so: %s", dlerror());
+                  return JNI_VERSION_1_6;
+              }
+              void* sym = dlsym(il2cpp, "il2cpp_init");
+              if (sym) {
+                  pDobbyHook(sym, (void*)hook_il2cpp_init, (void**)&orig_il2cpp_init);
+                  LOGI("il2cpp_init enganchado directamente");
+              }
               return JNI_VERSION_1_6;
           }
           EOF
