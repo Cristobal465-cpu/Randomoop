@@ -26,16 +26,11 @@ jobs:
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "Doorstop", __VA_ARGS__)
           #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "Doorstop", __VA_ARGS__)
 
-          typedef int (*DobbyHook_fn)(void* address, void* replace_call, void** origin_call);
           typedef int (*coreclr_initialize_fn)(const char*, const char*, int, const char**, const char**, void**, unsigned int*);
           typedef int (*coreclr_create_delegate_fn)(void*, unsigned int, const char*, const char*, const char*, void**);
-          typedef int (*il2cpp_init_fn)(const char*);
           typedef void (*doorstop_start_fn)();
 
-          static DobbyHook_fn pDobbyHook = nullptr;
-          static il2cpp_init_fn orig_il2cpp_init = nullptr;
           static bool initialized = false;
-
           static std::string g_files_dir;
           static bool g_enabled = true;
           static bool g_redirect_log = false;
@@ -93,6 +88,24 @@ jobs:
                   freopen((g_files_dir + "/doorstop_stderr.log").c_str(), "w", stderr);
               }
 
+              std::string corlib_full = g_files_dir + "/" + g_corlib_dir;
+              std::string target_full = g_files_dir + "/" + g_target_assembly;
+              std::string target_dir = target_full.substr(0, target_full.find_last_of('/'));
+              std::string proc_path = g_files_dir + "/AmongUs";
+              std::string search_dirs = corlib_full + ":" + target_dir;
+
+              setenv("DOORSTOP_INITIALIZED", "TRUE", 1);
+              setenv("DOORSTOP_INVOKE_DLL_PATH", target_full.c_str(), 1);
+              setenv("DOORSTOP_MANAGED_FOLDER_DIR", corlib_full.c_str(), 1);
+              setenv("DOORSTOP_CORLIB_OVERRIDE_DIR", corlib_full.c_str(), 1);
+              setenv("DOORSTOP_PROCESS_PATH", proc_path.c_str(), 1);
+              setenv("DOORSTOP_DLL_SEARCH_DIRS", search_dirs.c_str(), 1);
+              setenv("DOORSTOP_MONO_DEBUG_ENABLED", "FALSE", 1);
+              setenv("DOORSTOP_MONO_DEBUG_SUSPEND", "FALSE", 1);
+              setenv("DOORSTOP_MONO_DEBUG_ADDRESS", "127.0.0.1:10000", 1);
+
+              dlopen("libil2cpp.so", RTLD_NOW | RTLD_GLOBAL);
+
               void* coreclr = dlopen(g_coreclr_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
               if (!coreclr) {
                   LOGE("No se pudo cargar %s: %s", g_coreclr_path.c_str(), dlerror());
@@ -106,17 +119,12 @@ jobs:
                   return;
               }
 
-              std::string corlib_full = g_files_dir + "/" + g_corlib_dir;
-              std::string target_full = g_files_dir + "/" + g_target_assembly;
-              std::string target_dir = target_full.substr(0, target_full.find_last_of('/'));
-
               std::string tpa;
               collect_dlls(corlib_full, tpa);
               collect_dlls(target_dir, tpa);
 
-              std::string app_paths = corlib_full + ":" + target_dir;
               const char* keys[] = { "TRUSTED_PLATFORM_ASSEMBLIES", "APP_PATHS", "NATIVE_DLL_SEARCH_DIRECTORIES" };
-              const char* vals[] = { tpa.c_str(), app_paths.c_str(), app_paths.c_str() };
+              const char* vals[] = { tpa.c_str(), search_dirs.c_str(), search_dirs.c_str() };
 
               void* host = nullptr;
               unsigned int domain_id = 0;
@@ -140,11 +148,6 @@ jobs:
               start_fn();
           }
 
-          static int hook_il2cpp_init(const char* domain_name) {
-              start_coreclr();
-              return orig_il2cpp_init(domain_name);
-          }
-
           extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
               char pkg[256] = {0};
               FILE* f = fopen("/proc/self/cmdline", "r");
@@ -156,24 +159,7 @@ jobs:
               parse_config(g_files_dir + "/doorstop_config.ini");
               if (!g_enabled) return JNI_VERSION_1_6;
 
-              void* dobby = dlopen("libdobby.so", RTLD_NOW);
-              if (!dobby) {
-                  LOGE("No se encontro libdobby.so");
-                  return JNI_VERSION_1_6;
-              }
-              pDobbyHook = (DobbyHook_fn)dlsym(dobby, "DobbyHook");
-              if (!pDobbyHook) return JNI_VERSION_1_6;
-
-              void* il2cpp = dlopen("libil2cpp.so", RTLD_NOW | RTLD_GLOBAL);
-              if (!il2cpp) {
-                  LOGE("No se pudo cargar libil2cpp.so: %s", dlerror());
-                  return JNI_VERSION_1_6;
-              }
-              void* sym = dlsym(il2cpp, "il2cpp_init");
-              if (sym) {
-                  pDobbyHook(sym, (void*)hook_il2cpp_init, (void**)&orig_il2cpp_init);
-                  LOGI("il2cpp_init enganchado directamente");
-              }
+              start_coreclr();
               return JNI_VERSION_1_6;
           }
           EOF
