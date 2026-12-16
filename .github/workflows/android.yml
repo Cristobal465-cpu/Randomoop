@@ -26,6 +26,7 @@ jobs:
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "Doorstop", __VA_ARGS__)
           #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "Doorstop", __VA_ARGS__)
 
+          typedef jint (*JNI_OnLoad_fn)(JavaVM*, void*);
           typedef int (*coreclr_initialize_fn)(const char*, const char*, int, const char**, const char**, void**, unsigned int*);
           typedef int (*coreclr_create_delegate_fn)(void*, unsigned int, const char*, const char*, const char*, void**);
           typedef void (*doorstop_start_fn)();
@@ -78,7 +79,34 @@ jobs:
               closedir(d);
           }
 
-          static void start_coreclr() {
+          static void init_dotnet_jni(JavaVM* vm) {
+              const char* dotnet_libs[] = {
+                  "libSystem.Native.so",
+                  "libSystem.IO.Compression.Native.so",
+                  "libSystem.Globalization.Native.so",
+                  "libSystem.Security.Cryptography.Native.Android.so"
+              };
+              JNIEnv* env = nullptr;
+              vm->GetEnv((void**)&env, JNI_VERSION_1_6);
+
+              for (const char* lib : dotnet_libs) {
+                  void* h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
+                  if (!h) {
+                      LOGE("No se pudo cargar %s: %s", lib, dlerror());
+                      continue;
+                  }
+                  auto on_load = (JNI_OnLoad_fn)dlsym(h, "JNI_OnLoad");
+                  if (on_load) {
+                      on_load(vm, nullptr);
+                      if (env && env->ExceptionCheck()) {
+                          env->ExceptionClear();
+                      }
+                      LOGI("JNI_OnLoad inicializado en %s", lib);
+                  }
+              }
+          }
+
+          static void start_coreclr(JavaVM* vm) {
               if (initialized) return;
               initialized = true;
 
@@ -87,6 +115,8 @@ jobs:
                   freopen((g_files_dir + "/doorstop_stdout.log").c_str(), "w", stdout);
                   freopen((g_files_dir + "/doorstop_stderr.log").c_str(), "w", stderr);
               }
+
+              init_dotnet_jni(vm);
 
               std::string corlib_full = g_files_dir + "/" + g_corlib_dir;
               std::string target_full = g_files_dir + "/" + g_target_assembly;
@@ -159,7 +189,7 @@ jobs:
               parse_config(g_files_dir + "/doorstop_config.ini");
               if (!g_enabled) return JNI_VERSION_1_6;
 
-              start_coreclr();
+              start_coreclr(vm);
               return JNI_VERSION_1_6;
           }
           EOF
@@ -174,3 +204,4 @@ jobs:
         with:
           name: libdoorstop-arm64
           path: libdoorstop.so
+          
