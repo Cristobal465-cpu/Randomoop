@@ -18,6 +18,8 @@ jobs:
           #include <unistd.h>
           #include <dirent.h>
           #include <sys/stat.h>
+          #include <stdlib.h>
+          #include <cerrno>
           #include <cstdio>
           #include <cstdlib>
           #include <cstring>
@@ -40,6 +42,17 @@ jobs:
           static std::string g_target_assembly = "BepInEx/core/BepInEx.Unity.IL2CPP.dll";
           static std::string g_coreclr_path = "libcoreclr.so";
           static std::string g_corlib_dir = "dotnet";
+
+          static void debug_log(const std::string& msg, bool truncate = false) {
+              std::string log_path = g_files_dir + "/doorstop_debug.log";
+              FILE* lf = fopen(log_path.c_str(), truncate ? "w" : "a");
+              if (lf) {
+                  fprintf(lf, "%s\n", msg.c_str());
+                  fflush(lf);
+                  fclose(lf);
+              }
+              LOGI("%s", msg.c_str());
+          }
 
           static std::string trim(const std::string& s) {
               size_t a = s.find_first_not_of(" \t\r\n");
@@ -85,17 +98,43 @@ jobs:
               std::string user_id = std::to_string(getuid() / 100000);
               std::string internal_cache = "/data/user/" + user_id + "/" + g_pkg + "/cache";
               std::string tmp_dir = internal_cache + "/dotnet_tmp";
-              mkdir(internal_cache.c_str(), 0700);
-              if (mkdir(tmp_dir.c_str(), 0700) != 0 && access(tmp_dir.c_str(), W_OK) != 0) {
+
+              errno = 0;
+              int rc_cache = mkdir(internal_cache.c_str(), 0700);
+              int err_cache = errno;
+              errno = 0;
+              int rc_tmp = mkdir(tmp_dir.c_str(), 0700);
+              int err_tmp = errno;
+              chmod(tmp_dir.c_str(), 01777);
+
+              debug_log("internal_cache=" + internal_cache + " rc=" + std::to_string(rc_cache) + " err=" + std::to_string(err_cache));
+              debug_log("tmp_dir_init=" + tmp_dir + " rc=" + std::to_string(rc_tmp) + " err=" + std::to_string(err_tmp) + " W_OK=" + std::to_string(access(tmp_dir.c_str(), W_OK)));
+
+              if (access(tmp_dir.c_str(), W_OK) != 0) {
                   tmp_dir = g_files_dir + "/tmp";
                   mkdir(tmp_dir.c_str(), 0700);
+                  chmod(tmp_dir.c_str(), 01777);
+                  debug_log("fallback_tmp_dir=" + tmp_dir + " W_OK=" + std::to_string(access(tmp_dir.c_str(), W_OK)));
               }
+
+              std::string tmpl = tmp_dir + "/.test.XXXXXX";
+              errno = 0;
+              char* res = mkdtemp(&tmpl[0]);
+              if (res) {
+                  rmdir(res);
+                  debug_log("mkdtemp_test=OK");
+              } else {
+                  debug_log(std::string("mkdtemp_test=FAIL errno=") + std::to_string(errno) + " " + strerror(errno));
+              }
+
               setenv("TMPDIR", tmp_dir.c_str(), 1);
               setenv("TMP", tmp_dir.c_str(), 1);
               setenv("TEMP", tmp_dir.c_str(), 1);
               setenv("XDG_RUNTIME_DIR", tmp_dir.c_str(), 1);
               setenv("HOME", tmp_dir.c_str(), 1);
-              LOGI("TMPDIR=%s", tmp_dir.c_str());
+
+              const char* check = getenv("TMPDIR");
+              debug_log(std::string("getenv_TMPDIR=") + (check ? check : "NULL"));
           }
 
           static void init_dotnet_jni(JavaVM* vm) {
@@ -111,7 +150,7 @@ jobs:
               for (const char* lib : dotnet_libs) {
                   void* h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
                   if (!h) {
-                      LOGE("No se pudo cargar %s: %s", lib, dlerror());
+                      debug_log(std::string("dlopen_fail=") + lib + " " + dlerror());
                       continue;
                   }
                   auto on_load = (JNI_OnLoad_fn)dlsym(h, "JNI_OnLoad");
@@ -120,7 +159,7 @@ jobs:
                       if (env && env->ExceptionCheck()) {
                           env->ExceptionClear();
                       }
-                      LOGI("JNI_OnLoad inicializado en %s", lib);
+                      debug_log(std::string("JNI_OnLoad=OK ") + lib);
                   }
               }
           }
@@ -158,14 +197,14 @@ jobs:
 
               void* coreclr = dlopen(g_coreclr_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
               if (!coreclr) {
-                  LOGE("No se pudo cargar %s: %s", g_coreclr_path.c_str(), dlerror());
+                  debug_log(std::string("coreclr_dlopen_fail=") + dlerror());
                   return;
               }
 
               auto init_fn = (coreclr_initialize_fn)dlsym(coreclr, "coreclr_initialize");
               auto delegate_fn = (coreclr_create_delegate_fn)dlsym(coreclr, "coreclr_create_delegate");
               if (!init_fn || !delegate_fn) {
-                  LOGE("Faltan simbolos en libcoreclr.so");
+                  debug_log("coreclr_missing_symbols");
                   return;
               }
 
@@ -180,7 +219,7 @@ jobs:
               unsigned int domain_id = 0;
               int rc = init_fn(target_full.c_str(), "DoorstopDomain", 3, keys, vals, &host, &domain_id);
               if (rc < 0) {
-                  LOGE("coreclr_initialize fallo: 0x%x", rc);
+                  debug_log("coreclr_initialize_fail=" + std::to_string(rc));
                   return;
               }
 
@@ -190,11 +229,12 @@ jobs:
               doorstop_start_fn start_fn = nullptr;
               rc = delegate_fn(host, domain_id, asm_name.c_str(), "Doorstop.Entrypoint", "Start", (void**)&start_fn);
               if (rc < 0 || !start_fn) {
-                  LOGE("coreclr_create_delegate fallo: 0x%x", rc);
+                  debug_log("coreclr_delegate_fail=" + std::to_string(rc));
                   return;
               }
 
-              LOGI("Ejecutando Doorstop.Entrypoint:Start()");
+              const char* check_after = getenv("TMPDIR");
+              debug_log(std::string("before_start_TMPDIR=") + (check_after ? check_after : "NULL"));
               start_fn();
           }
 
@@ -207,8 +247,13 @@ jobs:
               }
               g_pkg = std::string(pkg);
               g_files_dir = std::string("/storage/emulated/0/Android/data/") + g_pkg + "/files";
+              debug_log("build=v5 pkg=" + g_pkg + " uid=" + std::to_string(getuid()), true);
+
               parse_config(g_files_dir + "/doorstop_config.ini");
-              if (!g_enabled) return JNI_VERSION_1_6;
+              if (!g_enabled) {
+                  debug_log("disabled_by_config");
+                  return JNI_VERSION_1_6;
+              }
 
               start_coreclr(vm);
               return JNI_VERSION_1_6;
