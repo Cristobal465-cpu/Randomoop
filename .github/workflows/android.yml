@@ -17,6 +17,7 @@ jobs:
           #include <android/log.h>
           #include <unistd.h>
           #include <dirent.h>
+          #include <sys/stat.h>
           #include <cstdio>
           #include <cstdlib>
           #include <cstring>
@@ -32,6 +33,7 @@ jobs:
           typedef void (*doorstop_start_fn)();
 
           static bool initialized = false;
+          static std::string g_pkg;
           static std::string g_files_dir;
           static bool g_enabled = true;
           static bool g_redirect_log = false;
@@ -79,6 +81,23 @@ jobs:
               closedir(d);
           }
 
+          static void setup_temp_dir() {
+              std::string user_id = std::to_string(getuid() / 100000);
+              std::string internal_cache = "/data/user/" + user_id + "/" + g_pkg + "/cache";
+              std::string tmp_dir = internal_cache + "/dotnet_tmp";
+              mkdir(internal_cache.c_str(), 0700);
+              if (mkdir(tmp_dir.c_str(), 0700) != 0 && access(tmp_dir.c_str(), W_OK) != 0) {
+                  tmp_dir = g_files_dir + "/tmp";
+                  mkdir(tmp_dir.c_str(), 0700);
+              }
+              setenv("TMPDIR", tmp_dir.c_str(), 1);
+              setenv("TMP", tmp_dir.c_str(), 1);
+              setenv("TEMP", tmp_dir.c_str(), 1);
+              setenv("XDG_RUNTIME_DIR", tmp_dir.c_str(), 1);
+              setenv("HOME", tmp_dir.c_str(), 1);
+              LOGI("TMPDIR=%s", tmp_dir.c_str());
+          }
+
           static void init_dotnet_jni(JavaVM* vm) {
               const char* dotnet_libs[] = {
                   "libSystem.Native.so",
@@ -116,6 +135,7 @@ jobs:
                   freopen((g_files_dir + "/doorstop_stderr.log").c_str(), "w", stderr);
               }
 
+              setup_temp_dir();
               init_dotnet_jni(vm);
 
               std::string corlib_full = g_files_dir + "/" + g_corlib_dir;
@@ -185,7 +205,8 @@ jobs:
                   fread(pkg, 1, sizeof(pkg) - 1, f);
                   fclose(f);
               }
-              g_files_dir = std::string("/storage/emulated/0/Android/data/") + pkg + "/files";
+              g_pkg = std::string(pkg);
+              g_files_dir = std::string("/storage/emulated/0/Android/data/") + g_pkg + "/files";
               parse_config(g_files_dir + "/doorstop_config.ini");
               if (!g_enabled) return JNI_VERSION_1_6;
 
