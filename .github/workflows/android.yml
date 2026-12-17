@@ -9,6 +9,176 @@ jobs:
   build-android:
     runs-on: ubuntu-latest
     steps:
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build DoorstopShim.dll and embed header
+        run: |
+          mkdir -p shim
+          cat << 'EOF' > shim/DoorstopShim.csproj
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net8.0</TargetFramework>
+              <OutputType>Library</OutputType>
+              <AssemblyName>DoorstopShim</AssemblyName>
+              <Nullable>disable</Nullable>
+              <ImplicitUsings>disable</ImplicitUsings>
+            </PropertyGroup>
+          </Project>
+          EOF
+
+          cat << 'EOF' > shim/DoorstopShim.cs
+          using System;
+          using System.IO;
+          using System.Reflection;
+          using System.Threading;
+
+          namespace DoorstopShim
+          {
+              public static class Entry
+              {
+                  [ThreadStatic]
+                  private static bool s_inPatch;
+                  private static string s_logPath;
+
+                  private static void Log(string msg)
+                  {
+                      try
+                      {
+                          if (!string.IsNullOrEmpty(s_logPath))
+                              File.AppendAllText(s_logPath, "[shim] " + msg + "\n");
+                      }
+                      catch { }
+                  }
+
+                  private static bool MutexPrefix(Mutex __instance, bool __0, string __1, ref bool __3)
+                  {
+                      if (s_inPatch || string.IsNullOrEmpty(__1))
+                          return true;
+
+                      s_inPatch = true;
+                      try
+                      {
+                          Log("bypass_mutex=" + __1);
+                          var unnamed = new Mutex(__0);
+                          __instance.SafeWaitHandle = unnamed.SafeWaitHandle;
+                          GC.SuppressFinalize(unnamed);
+                          __3 = true;
+                          return false;
+                      }
+                      catch (Exception ex)
+                      {
+                          Log("mutex_prefix_err=" + ex);
+                          return true;
+                      }
+                      finally
+                      {
+                          s_inPatch = false;
+                      }
+                  }
+
+                  public static void Start()
+                  {
+                      string filesDir = Environment.GetEnvironmentVariable("DOORSTOP_FILES_DIR");
+                      if (!string.IsNullOrEmpty(filesDir))
+                          s_logPath = Path.Combine(filesDir, "doorstop_debug.log");
+
+                      Log("shim_start");
+
+                      try
+                      {
+                          MethodInfo target = null;
+                          foreach (var m in typeof(Mutex).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
+                          {
+                              if (m.Name == "CreateMutexCore")
+                              {
+                                  var ps = m.GetParameters();
+                                  if (ps.Length == 4
+                                      && ps[0].ParameterType == typeof(bool)
+                                      && ps[1].ParameterType == typeof(string)
+                                      && ps[3].ParameterType == typeof(bool).MakeByRefType())
+                                  {
+                                      target = m;
+                                      break;
+                                  }
+                              }
+                          }
+
+                          if (target == null)
+                          {
+                              Log("CreateMutexCore_4arg_not_found");
+                          }
+                          else
+                          {
+                              Log("target=" + target);
+                              var harmonyAsm = Assembly.Load("0Harmony");
+                              var harmonyType = harmonyAsm.GetType("HarmonyLib.Harmony", true);
+                              var harmonyMethodType = harmonyAsm.GetType("HarmonyLib.HarmonyMethod", true);
+                              var harmony = Activator.CreateInstance(harmonyType, new object[] { "com.doorstop.mutexbypass" });
+                              var prefixInfo = typeof(Entry).GetMethod("MutexPrefix", BindingFlags.Static | BindingFlags.NonPublic);
+                              var prefixArg = Activator.CreateInstance(harmonyMethodType, new object[] { prefixInfo });
+
+                              MethodInfo patchMethod = null;
+                              foreach (var pm in harmonyType.GetMethods(BindingFlags.Instance | BindingFlags.Public))
+                              {
+                                  if (pm.Name == "Patch")
+                                  {
+                                      var pms = pm.GetParameters();
+                                      if (pms.Length >= 2 && pms[0].ParameterType == typeof(MethodBase) && pms[1].ParameterType == harmonyMethodType)
+                                      {
+                                          patchMethod = pm;
+                                          break;
+                                      }
+                                  }
+                              }
+
+                              if (patchMethod != null)
+                              {
+                                  var args = new object[patchMethod.GetParameters().Length];
+                                  args[0] = target;
+                                  args[1] = prefixArg;
+                                  patchMethod.Invoke(harmony, args);
+                                  Log("harmony_patch=OK");
+                              }
+                              else
+                              {
+                                  Log("harmony_patch_method_not_found");
+                              }
+                          }
+                      }
+                      catch (Exception ex)
+                      {
+                          Log("patch_exception=" + ex);
+                      }
+
+                      try
+                      {
+                          Log("calling_Doorstop_Entrypoint_Start");
+                          var bepAsm = Assembly.Load("BepInEx.Unity.IL2CPP");
+                          var epType = bepAsm.GetType("Doorstop.Entrypoint", true);
+                          var startMethod = epType.GetMethod("Start", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                          if (startMethod == null)
+                          {
+                              Log("Doorstop.Entrypoint.Start_not_found");
+                              return;
+                          }
+                          startMethod.Invoke(null, null);
+                          Log("Doorstop_Entrypoint_Start=RETURNED");
+                      }
+                      catch (Exception ex)
+                      {
+                          Log("entrypoint_exception=" + ex);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          dotnet build shim/DoorstopShim.csproj -c Release -o shim_out
+          python3 -c 'data=open("shim_out/DoorstopShim.dll","rb").read(); open("shim_bytes.h","w").write("static const unsigned char g_shim_dll[] = {" + ",".join(str(b) for b in data) + "};\nstatic const unsigned int g_shim_dll_len = " + str(len(data)) + ";\n")'
+
       - name: Write Android Doorstop source
         run: |
           cat << 'EOF' > android_doorstop.cpp
@@ -18,16 +188,15 @@ jobs:
           #include <unistd.h>
           #include <dirent.h>
           #include <sys/stat.h>
-          #include <stdlib.h>
           #include <cerrno>
           #include <cstdio>
           #include <cstdlib>
           #include <cstring>
           #include <string>
           #include <fstream>
+          #include "shim_bytes.h"
 
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "Doorstop", __VA_ARGS__)
-          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "Doorstop", __VA_ARGS__)
 
           typedef jint (*JNI_OnLoad_fn)(JavaVM*, void*);
           typedef int (*coreclr_initialize_fn)(const char*, const char*, int, const char**, const char**, void**, unsigned int*);
@@ -37,6 +206,7 @@ jobs:
           static bool initialized = false;
           static std::string g_pkg;
           static std::string g_files_dir;
+          static std::string g_internal_cache;
           static bool g_enabled = true;
           static bool g_redirect_log = false;
           static std::string g_target_assembly = "BepInEx/core/BepInEx.Unity.IL2CPP.dll";
@@ -96,45 +266,38 @@ jobs:
 
           static void setup_temp_dir() {
               std::string user_id = std::to_string(getuid() / 100000);
-              std::string internal_cache = "/data/user/" + user_id + "/" + g_pkg + "/cache";
-              std::string tmp_dir = internal_cache + "/dotnet_tmp";
-
-              errno = 0;
-              int rc_cache = mkdir(internal_cache.c_str(), 0700);
-              int err_cache = errno;
-              errno = 0;
-              int rc_tmp = mkdir(tmp_dir.c_str(), 0700);
-              int err_tmp = errno;
+              g_internal_cache = "/data/user/" + user_id + "/" + g_pkg + "/cache";
+              std::string tmp_dir = g_internal_cache + "/dotnet_tmp";
+              mkdir(g_internal_cache.c_str(), 0700);
+              mkdir(tmp_dir.c_str(), 0700);
               chmod(tmp_dir.c_str(), 01777);
-
-              debug_log("internal_cache=" + internal_cache + " rc=" + std::to_string(rc_cache) + " err=" + std::to_string(err_cache));
-              debug_log("tmp_dir_init=" + tmp_dir + " rc=" + std::to_string(rc_tmp) + " err=" + std::to_string(err_tmp) + " W_OK=" + std::to_string(access(tmp_dir.c_str(), W_OK)));
-
               if (access(tmp_dir.c_str(), W_OK) != 0) {
+                  g_internal_cache = g_files_dir;
                   tmp_dir = g_files_dir + "/tmp";
                   mkdir(tmp_dir.c_str(), 0700);
-                  chmod(tmp_dir.c_str(), 01777);
-                  debug_log("fallback_tmp_dir=" + tmp_dir + " W_OK=" + std::to_string(access(tmp_dir.c_str(), W_OK)));
               }
-
-              std::string tmpl = tmp_dir + "/.test.XXXXXX";
-              errno = 0;
-              char* res = mkdtemp(&tmpl[0]);
-              if (res) {
-                  rmdir(res);
-                  debug_log("mkdtemp_test=OK");
-              } else {
-                  debug_log(std::string("mkdtemp_test=FAIL errno=") + std::to_string(errno) + " " + strerror(errno));
-              }
-
               setenv("TMPDIR", tmp_dir.c_str(), 1);
               setenv("TMP", tmp_dir.c_str(), 1);
               setenv("TEMP", tmp_dir.c_str(), 1);
               setenv("XDG_RUNTIME_DIR", tmp_dir.c_str(), 1);
               setenv("HOME", tmp_dir.c_str(), 1);
+          }
 
-              const char* check = getenv("TMPDIR");
-              debug_log(std::string("getenv_TMPDIR=") + (check ? check : "NULL"));
+          static std::string write_shim_dll() {
+              std::string shim_path = g_internal_cache + "/DoorstopShim.dll";
+              FILE* sf = fopen(shim_path.c_str(), "wb");
+              if (!sf) {
+                  debug_log("shim_write_fail errno=" + std::to_string(errno));
+                  return "";
+              }
+              size_t written = fwrite(g_shim_dll, 1, g_shim_dll_len, sf);
+              fclose(sf);
+              if (written != g_shim_dll_len) {
+                  debug_log("shim_write_incomplete=" + std::to_string(written));
+                  return "";
+              }
+              debug_log("shim_write=OK bytes=" + std::to_string(g_shim_dll_len));
+              return shim_path;
           }
 
           static void init_dotnet_jni(JavaVM* vm) {
@@ -146,20 +309,13 @@ jobs:
               };
               JNIEnv* env = nullptr;
               vm->GetEnv((void**)&env, JNI_VERSION_1_6);
-
               for (const char* lib : dotnet_libs) {
                   void* h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
-                  if (!h) {
-                      debug_log(std::string("dlopen_fail=") + lib + " " + dlerror());
-                      continue;
-                  }
+                  if (!h) continue;
                   auto on_load = (JNI_OnLoad_fn)dlsym(h, "JNI_OnLoad");
                   if (on_load) {
                       on_load(vm, nullptr);
-                      if (env && env->ExceptionCheck()) {
-                          env->ExceptionClear();
-                      }
-                      debug_log(std::string("JNI_OnLoad=OK ") + lib);
+                      if (env && env->ExceptionCheck()) env->ExceptionClear();
                   }
               }
           }
@@ -189,10 +345,12 @@ jobs:
               setenv("DOORSTOP_CORLIB_OVERRIDE_DIR", corlib_full.c_str(), 1);
               setenv("DOORSTOP_PROCESS_PATH", proc_path.c_str(), 1);
               setenv("DOORSTOP_DLL_SEARCH_DIRS", search_dirs.c_str(), 1);
+              setenv("DOORSTOP_FILES_DIR", g_files_dir.c_str(), 1);
               setenv("DOORSTOP_MONO_DEBUG_ENABLED", "FALSE", 1);
               setenv("DOORSTOP_MONO_DEBUG_SUSPEND", "FALSE", 1);
               setenv("DOORSTOP_MONO_DEBUG_ADDRESS", "127.0.0.1:10000", 1);
 
+              std::string shim_path = write_shim_dll();
               dlopen("libil2cpp.so", RTLD_NOW | RTLD_GLOBAL);
 
               void* coreclr = dlopen(g_coreclr_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
@@ -211,6 +369,11 @@ jobs:
               std::string tpa;
               collect_dlls(corlib_full, tpa);
               collect_dlls(target_dir, tpa);
+              if (!shim_path.empty()) {
+                  if (!tpa.empty()) tpa += ":";
+                  tpa += shim_path;
+                  search_dirs += ":" + g_internal_cache;
+              }
 
               const char* keys[] = { "TRUSTED_PLATFORM_ASSEMBLIES", "APP_PATHS", "NATIVE_DLL_SEARCH_DIRECTORIES" };
               const char* vals[] = { tpa.c_str(), search_dirs.c_str(), search_dirs.c_str() };
@@ -223,18 +386,26 @@ jobs:
                   return;
               }
 
-              std::string asm_name = g_target_assembly.substr(g_target_assembly.find_last_of('/') + 1);
-              if (asm_name.size() > 4) asm_name = asm_name.substr(0, asm_name.size() - 4);
-
               doorstop_start_fn start_fn = nullptr;
-              rc = delegate_fn(host, domain_id, asm_name.c_str(), "Doorstop.Entrypoint", "Start", (void**)&start_fn);
-              if (rc < 0 || !start_fn) {
-                  debug_log("coreclr_delegate_fail=" + std::to_string(rc));
-                  return;
+              if (!shim_path.empty()) {
+                  rc = delegate_fn(host, domain_id, "DoorstopShim", "DoorstopShim.Entry", "Start", (void**)&start_fn);
+                  if (rc < 0 || !start_fn) {
+                      debug_log("shim_delegate_fail=" + std::to_string(rc));
+                      start_fn = nullptr;
+                  }
               }
 
-              const char* check_after = getenv("TMPDIR");
-              debug_log(std::string("before_start_TMPDIR=") + (check_after ? check_after : "NULL"));
+              if (!start_fn) {
+                  std::string asm_name = g_target_assembly.substr(g_target_assembly.find_last_of('/') + 1);
+                  if (asm_name.size() > 4) asm_name = asm_name.substr(0, asm_name.size() - 4);
+                  rc = delegate_fn(host, domain_id, asm_name.c_str(), "Doorstop.Entrypoint", "Start", (void**)&start_fn);
+                  if (rc < 0 || !start_fn) {
+                      debug_log("coreclr_delegate_fail=" + std::to_string(rc));
+                      return;
+                  }
+              }
+
+              debug_log("invoking_start");
               start_fn();
           }
 
@@ -247,13 +418,10 @@ jobs:
               }
               g_pkg = std::string(pkg);
               g_files_dir = std::string("/storage/emulated/0/Android/data/") + g_pkg + "/files";
-              debug_log("build=v5 pkg=" + g_pkg + " uid=" + std::to_string(getuid()), true);
+              debug_log("build=v6 pkg=" + g_pkg + " uid=" + std::to_string(getuid()), true);
 
               parse_config(g_files_dir + "/doorstop_config.ini");
-              if (!g_enabled) {
-                  debug_log("disabled_by_config");
-                  return JNI_VERSION_1_6;
-              }
+              if (!g_enabled) return JNI_VERSION_1_6;
 
               start_coreclr(vm);
               return JNI_VERSION_1_6;
@@ -263,7 +431,7 @@ jobs:
       - name: Compile libdoorstop.so (arm64-v8a)
         run: |
           CLANG="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
-          "$CLANG" -shared -fPIC -O2 -std=c++17 android_doorstop.cpp -o libdoorstop.so -llog -ldl
+          "$CLANG" -shared -fPIC -O2 -std=c++17 android_doorstop.cpp -I. -o libdoorstop.so -llog -ldl
 
       - name: Upload libdoorstop.so
         uses: actions/upload-artifact@v4
