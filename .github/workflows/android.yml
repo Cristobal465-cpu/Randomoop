@@ -188,6 +188,7 @@ jobs:
           #include <unistd.h>
           #include <dirent.h>
           #include <sys/stat.h>
+          #include <limits.h>
           #include <cerrno>
           #include <cstdio>
           #include <cstdlib>
@@ -199,14 +200,20 @@ jobs:
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "Doorstop", __VA_ARGS__)
 
           typedef jint (*JNI_OnLoad_fn)(JavaVM*, void*);
+          typedef int (*DobbyHook_fn)(void* address, void* replace_call, void** origin_call);
+          typedef int (*il2cpp_init_fn)(const char*);
+          typedef int (*il2cpp_init_utf16_fn)(const unsigned short*);
           typedef int (*coreclr_initialize_fn)(const char*, const char*, int, const char**, const char**, void**, unsigned int*);
           typedef int (*coreclr_create_delegate_fn)(void*, unsigned int, const char*, const char*, const char*, void**);
           typedef void (*doorstop_start_fn)();
 
-          static bool initialized = false;
+          static bool g_coreclr_started = false;
+          static il2cpp_init_fn orig_il2cpp_init = nullptr;
+          static il2cpp_init_utf16_fn orig_il2cpp_init_utf16 = nullptr;
           static std::string g_pkg;
           static std::string g_files_dir;
           static std::string g_internal_cache;
+          static std::string g_shim_path;
           static bool g_enabled = true;
           static bool g_redirect_log = false;
           static std::string g_target_assembly = "BepInEx/core/BepInEx.Unity.IL2CPP.dll";
@@ -320,42 +327,30 @@ jobs:
               }
           }
 
-          static void start_coreclr(JavaVM* vm) {
-              if (initialized) return;
-              initialized = true;
+          static void start_coreclr() {
+              if (g_coreclr_started) return;
+              g_coreclr_started = true;
 
+              debug_log("starting_coreclr");
+
+              char old_cwd[PATH_MAX] = {0};
+              bool has_old_cwd = (getcwd(old_cwd, sizeof(old_cwd)) != nullptr);
               chdir(g_files_dir.c_str());
+
               if (g_redirect_log) {
                   freopen((g_files_dir + "/doorstop_stdout.log").c_str(), "w", stdout);
                   freopen((g_files_dir + "/doorstop_stderr.log").c_str(), "w", stderr);
               }
 
-              setup_temp_dir();
-              init_dotnet_jni(vm);
-
               std::string corlib_full = g_files_dir + "/" + g_corlib_dir;
               std::string target_full = g_files_dir + "/" + g_target_assembly;
               std::string target_dir = target_full.substr(0, target_full.find_last_of('/'));
-              std::string proc_path = g_files_dir + "/AmongUs";
               std::string search_dirs = corlib_full + ":" + target_dir;
-
-              setenv("DOORSTOP_INITIALIZED", "TRUE", 1);
-              setenv("DOORSTOP_INVOKE_DLL_PATH", target_full.c_str(), 1);
-              setenv("DOORSTOP_MANAGED_FOLDER_DIR", corlib_full.c_str(), 1);
-              setenv("DOORSTOP_CORLIB_OVERRIDE_DIR", corlib_full.c_str(), 1);
-              setenv("DOORSTOP_PROCESS_PATH", proc_path.c_str(), 1);
-              setenv("DOORSTOP_DLL_SEARCH_DIRS", search_dirs.c_str(), 1);
-              setenv("DOORSTOP_FILES_DIR", g_files_dir.c_str(), 1);
-              setenv("DOORSTOP_MONO_DEBUG_ENABLED", "FALSE", 1);
-              setenv("DOORSTOP_MONO_DEBUG_SUSPEND", "FALSE", 1);
-              setenv("DOORSTOP_MONO_DEBUG_ADDRESS", "127.0.0.1:10000", 1);
-
-              std::string shim_path = write_shim_dll();
-              dlopen("libil2cpp.so", RTLD_NOW | RTLD_GLOBAL);
 
               void* coreclr = dlopen(g_coreclr_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
               if (!coreclr) {
                   debug_log(std::string("coreclr_dlopen_fail=") + dlerror());
+                  if (has_old_cwd) chdir(old_cwd);
                   return;
               }
 
@@ -363,15 +358,16 @@ jobs:
               auto delegate_fn = (coreclr_create_delegate_fn)dlsym(coreclr, "coreclr_create_delegate");
               if (!init_fn || !delegate_fn) {
                   debug_log("coreclr_missing_symbols");
+                  if (has_old_cwd) chdir(old_cwd);
                   return;
               }
 
               std::string tpa;
               collect_dlls(corlib_full, tpa);
               collect_dlls(target_dir, tpa);
-              if (!shim_path.empty()) {
+              if (!g_shim_path.empty()) {
                   if (!tpa.empty()) tpa += ":";
-                  tpa += shim_path;
+                  tpa += g_shim_path;
                   search_dirs += ":" + g_internal_cache;
               }
 
@@ -383,11 +379,12 @@ jobs:
               int rc = init_fn(target_full.c_str(), "DoorstopDomain", 3, keys, vals, &host, &domain_id);
               if (rc < 0) {
                   debug_log("coreclr_initialize_fail=" + std::to_string(rc));
+                  if (has_old_cwd) chdir(old_cwd);
                   return;
               }
 
               doorstop_start_fn start_fn = nullptr;
-              if (!shim_path.empty()) {
+              if (!g_shim_path.empty()) {
                   rc = delegate_fn(host, domain_id, "DoorstopShim", "DoorstopShim.Entry", "Start", (void**)&start_fn);
                   if (rc < 0 || !start_fn) {
                       debug_log("shim_delegate_fail=" + std::to_string(rc));
@@ -401,12 +398,32 @@ jobs:
                   rc = delegate_fn(host, domain_id, asm_name.c_str(), "Doorstop.Entrypoint", "Start", (void**)&start_fn);
                   if (rc < 0 || !start_fn) {
                       debug_log("coreclr_delegate_fail=" + std::to_string(rc));
+                      if (has_old_cwd) chdir(old_cwd);
                       return;
                   }
               }
 
               debug_log("invoking_start");
               start_fn();
+              debug_log("start_returned_to_native");
+
+              if (has_old_cwd) chdir(old_cwd);
+          }
+
+          static int hook_il2cpp_init(const char* domain_name) {
+              debug_log(std::string("hook_il2cpp_init_enter domain=") + (domain_name ? domain_name : "NULL"));
+              int rc = orig_il2cpp_init(domain_name);
+              debug_log("orig_il2cpp_init_returned=" + std::to_string(rc));
+              start_coreclr();
+              return rc;
+          }
+
+          static int hook_il2cpp_init_utf16(const unsigned short* domain_name) {
+              debug_log("hook_il2cpp_init_utf16_enter");
+              int rc = orig_il2cpp_init_utf16(domain_name);
+              debug_log("orig_il2cpp_init_utf16_returned=" + std::to_string(rc));
+              start_coreclr();
+              return rc;
           }
 
           extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
@@ -418,24 +435,22 @@ jobs:
               }
               g_pkg = std::string(pkg);
               g_files_dir = std::string("/storage/emulated/0/Android/data/") + g_pkg + "/files";
-              debug_log("build=v6 pkg=" + g_pkg + " uid=" + std::to_string(getuid()), true);
+              debug_log("build=v7 pkg=" + g_pkg + " uid=" + std::to_string(getuid()), true);
 
               parse_config(g_files_dir + "/doorstop_config.ini");
-              if (!g_enabled) return JNI_VERSION_1_6;
+              if (!g_enabled) {
+                  debug_log("disabled_by_config");
+                  return JNI_VERSION_1_6;
+              }
 
-              start_coreclr(vm);
-              return JNI_VERSION_1_6;
-          }
-          EOF
+              setup_temp_dir();
+              init_dotnet_jni(vm);
+              g_shim_path = write_shim_dll();
 
-      - name: Compile libdoorstop.so (arm64-v8a)
-        run: |
-          CLANG="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
-          "$CLANG" -shared -fPIC -O2 -std=c++17 android_doorstop.cpp -I. -o libdoorstop.so -llog -ldl
+              std::string corlib_full = g_files_dir + "/" + g_corlib_dir;
+              std::string target_full = g_files_dir + "/" + g_target_assembly;
+              std::string target_dir = target_full.substr(0, target_full.find_last_of('/'));
+              std::string proc_path = g_files_dir + "/AmongUs";
+              std::string search_dirs = corlib_full + ":" + target_dir;
 
-      - name: Upload libdoorstop.so
-        uses: actions/upload-artifact@v4
-        with:
-          name: libdoorstop-arm64
-          path: libdoorstop.so
-          
+              setenv("DOORSTOP_I
