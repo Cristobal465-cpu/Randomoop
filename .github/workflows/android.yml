@@ -39,25 +39,18 @@ jobs:
           {
               public static class Entry
               {
-                  [ThreadStatic]
-                  private static bool s_inPatch;
+                  [ThreadStatic] private static bool s_inPatch;
                   private static string s_logPath;
 
                   private static void Log(string msg)
                   {
-                      try
-                      {
-                          if (!string.IsNullOrEmpty(s_logPath))
-                              File.AppendAllText(s_logPath, "[shim] " + msg + "\n");
-                      }
+                      try { if (!string.IsNullOrEmpty(s_logPath)) File.AppendAllText(s_logPath, "[shim] " + msg + "\n"); }
                       catch { }
                   }
 
                   private static bool MutexPrefix(Mutex __instance, bool __0, string __1, ref bool __3)
                   {
-                      if (s_inPatch || string.IsNullOrEmpty(__1))
-                          return true;
-
+                      if (s_inPatch || string.IsNullOrEmpty(__1)) return true;
                       s_inPatch = true;
                       try
                       {
@@ -68,109 +61,63 @@ jobs:
                           __3 = true;
                           return false;
                       }
-                      catch (Exception ex)
-                      {
-                          Log("mutex_prefix_err=" + ex);
-                          return true;
-                      }
-                      finally
-                      {
-                          s_inPatch = false;
-                      }
+                      catch (Exception ex) { Log("mutex_prefix_err=" + ex); return true; }
+                      finally { s_inPatch = false; }
                   }
 
                   public static void Start()
                   {
                       string filesDir = Environment.GetEnvironmentVariable("DOORSTOP_FILES_DIR");
-                      if (!string.IsNullOrEmpty(filesDir))
-                          s_logPath = Path.Combine(filesDir, "doorstop_debug.log");
-
+                      if (!string.IsNullOrEmpty(filesDir)) s_logPath = Path.Combine(filesDir, "doorstop_debug.log");
                       Log("shim_start");
-
                       try
                       {
                           MethodInfo target = null;
                           foreach (var m in typeof(Mutex).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
                           {
-                              if (m.Name == "CreateMutexCore")
-                              {
-                                  var ps = m.GetParameters();
-                                  if (ps.Length == 4
-                                      && ps[0].ParameterType == typeof(bool)
-                                      && ps[1].ParameterType == typeof(string)
-                                      && ps[3].ParameterType == typeof(bool).MakeByRefType())
-                                  {
-                                      target = m;
-                                      break;
-                                  }
-                              }
+                              if (m.Name != "CreateMutexCore") continue;
+                              var ps = m.GetParameters();
+                              if (ps.Length == 4 && ps[0].ParameterType == typeof(bool) && ps[1].ParameterType == typeof(string) && ps[3].ParameterType == typeof(bool).MakeByRefType())
+                              { target = m; break; }
                           }
-
-                          if (target == null)
-                          {
-                              Log("CreateMutexCore_4arg_not_found");
-                          }
+                          if (target == null) Log("CreateMutexCore_4arg_not_found");
                           else
                           {
                               Log("target=" + target);
                               var harmonyAsm = Assembly.Load("0Harmony");
                               var harmonyType = harmonyAsm.GetType("HarmonyLib.Harmony", true);
-                              var harmonyMethodType = harmonyAsm.GetType("HarmonyLib.HarmonyMethod", true);
+                              var hmType = harmonyAsm.GetType("HarmonyLib.HarmonyMethod", true);
                               var harmony = Activator.CreateInstance(harmonyType, new object[] { "com.doorstop.mutexbypass" });
-                              var prefixInfo = typeof(Entry).GetMethod("MutexPrefix", BindingFlags.Static | BindingFlags.NonPublic);
-                              var prefixArg = Activator.CreateInstance(harmonyMethodType, new object[] { prefixInfo });
-
+                              var prefixArg = Activator.CreateInstance(hmType, new object[] { typeof(Entry).GetMethod("MutexPrefix", BindingFlags.Static | BindingFlags.NonPublic) });
                               MethodInfo patchMethod = null;
                               foreach (var pm in harmonyType.GetMethods(BindingFlags.Instance | BindingFlags.Public))
                               {
-                                  if (pm.Name == "Patch")
-                                  {
-                                      var pms = pm.GetParameters();
-                                      if (pms.Length >= 2 && pms[0].ParameterType == typeof(MethodBase) && pms[1].ParameterType == harmonyMethodType)
-                                      {
-                                          patchMethod = pm;
-                                          break;
-                                      }
-                                  }
+                                  if (pm.Name != "Patch") continue;
+                                  var pms = pm.GetParameters();
+                                  if (pms.Length >= 2 && pms[0].ParameterType == typeof(MethodBase) && pms[1].ParameterType == hmType)
+                                  { patchMethod = pm; break; }
                               }
-
                               if (patchMethod != null)
                               {
                                   var args = new object[patchMethod.GetParameters().Length];
-                                  args[0] = target;
-                                  args[1] = prefixArg;
+                                  args[0] = target; args[1] = prefixArg;
                                   patchMethod.Invoke(harmony, args);
                                   Log("harmony_patch=OK");
                               }
-                              else
-                              {
-                                  Log("harmony_patch_method_not_found");
-                              }
+                              else Log("harmony_patch_method_not_found");
                           }
                       }
-                      catch (Exception ex)
-                      {
-                          Log("patch_exception=" + ex);
-                      }
+                      catch (Exception ex) { Log("patch_exception=" + ex); }
 
                       try
                       {
                           Log("calling_Doorstop_Entrypoint_Start");
-                          var bepAsm = Assembly.Load("BepInEx.Unity.IL2CPP");
-                          var epType = bepAsm.GetType("Doorstop.Entrypoint", true);
-                          var startMethod = epType.GetMethod("Start", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                          if (startMethod == null)
-                          {
-                              Log("Doorstop.Entrypoint.Start_not_found");
-                              return;
-                          }
+                          var startMethod = Assembly.Load("BepInEx.Unity.IL2CPP").GetType("Doorstop.Entrypoint", true).GetMethod("Start", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                          if (startMethod == null) { Log("Doorstop.Entrypoint.Start_not_found"); return; }
                           startMethod.Invoke(null, null);
                           Log("Doorstop_Entrypoint_Start=RETURNED");
                       }
-                      catch (Exception ex)
-                      {
-                          Log("entrypoint_exception=" + ex);
-                      }
+                      catch (Exception ex) { Log("entrypoint_exception=" + ex); }
                   }
               }
           }
@@ -200,8 +147,8 @@ jobs:
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "Doorstop", __VA_ARGS__)
 
           typedef jint (*JNI_OnLoad_fn)(JavaVM*, void*);
-          typedef int (*DobbyHook_fn)(void* address, void* replace_call, void** origin_call);
-          typedef int (*il2cpp_init_fn)(const char* domain_name);
+          typedef int (*DobbyHook_fn)(void*, void*, void**);
+          typedef int (*il2cpp_init_fn)(const char*);
           typedef void* (*il2cpp_domain_get_fn)();
           typedef int (*coreclr_initialize_fn)(const char*, const char*, int, const char**, const char**, void**, unsigned int*);
           typedef int (*coreclr_create_delegate_fn)(void*, unsigned int, const char*, const char*, const char*, void**);
@@ -210,33 +157,22 @@ jobs:
           static bool coreclr_started = false;
           static il2cpp_init_fn orig_il2cpp_init = nullptr;
           static il2cpp_domain_get_fn g_il2cpp_domain_get = nullptr;
-
-          static std::string g_pkg;
-          static std::string g_files_dir;
-          static std::string g_internal_cache;
-          static std::string g_shim_path;
-          static bool g_enabled = true;
-          static bool g_redirect_log = false;
+          static std::string g_pkg, g_files_dir, g_internal_cache, g_shim_path;
+          static bool g_enabled = true, g_redirect_log = false;
           static std::string g_target_assembly = "BepInEx/core/BepInEx.Unity.IL2CPP.dll";
           static std::string g_coreclr_path = "libcoreclr.so";
           static std::string g_corlib_dir = "dotnet";
 
           static void debug_log(const std::string& msg, bool truncate = false) {
-              std::string log_path = g_files_dir + "/doorstop_debug.log";
-              FILE* lf = fopen(log_path.c_str(), truncate ? "w" : "a");
-              if (lf) {
-                  fprintf(lf, "%s\n", msg.c_str());
-                  fflush(lf);
-                  fclose(lf);
-              }
+              FILE* lf = fopen((g_files_dir + "/doorstop_debug.log").c_str(), truncate ? "w" : "a");
+              if (lf) { fprintf(lf, "%s\n", msg.c_str()); fflush(lf); fclose(lf); }
               LOGI("%s", msg.c_str());
           }
 
           static std::string trim(const std::string& s) {
               size_t a = s.find_first_not_of(" \t\r\n");
               if (a == std::string::npos) return "";
-              size_t b = s.find_last_not_of(" \t\r\n");
-              return s.substr(a, b - a + 1);
+              return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
           }
 
           static void parse_config(const std::string& path) {
@@ -248,8 +184,7 @@ jobs:
                   if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
                   size_t eq = line.find('=');
                   if (eq == std::string::npos) continue;
-                  std::string k = trim(line.substr(0, eq));
-                  std::string v = trim(line.substr(eq + 1));
+                  std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
                   if (k == "enabled") g_enabled = (v == "true" || v == "1");
                   else if (k == "redirect_output_log") g_redirect_log = (v == "true" || v == "1");
                   else if (k == "target_assembly") g_target_assembly = v;
@@ -267,29 +202,159 @@ jobs:
                   if (name.size() > 4 && name.substr(name.size() - 4) == ".dll") {
                       if (!tpa.empty()) tpa += ":";
                       tpa += dir + "/" + name;
+                  }
+              }
+              closedir(d);
+          }
+
+          static void setup_temp_dir() {
+              g_internal_cache = "/data/user/" + std::to_string(getuid() / 100000) + "/" + g_pkg + "/cache";
+              std::string tmp_dir = g_internal_cache + "/dotnet_tmp";
+              mkdir(g_internal_cache.c_str(), 0700);
+              mkdir(tmp_dir.c_str(), 0700);
+              chmod(tmp_dir.c_str(), 01777);
+              if (access(tmp_dir.c_str(), W_OK) != 0) {
+                  g_internal_cache = g_files_dir;
+                  tmp_dir = g_files_dir + "/tmp";
+                  mkdir(tmp_dir.c_str(), 0700);
+              }
+              setenv("TMPDIR", tmp_dir.c_str(), 1);
+              setenv("TMP", tmp_dir.c_str(), 1);
+              setenv("TEMP", tmp_dir.c_str(), 1);
+              setenv("XDG_RUNTIME_DIR", tmp_dir.c_str(), 1);
+              setenv("HOME", tmp_dir.c_str(), 1);
+          }
+
+          static std::string write_shim_dll() {
+              std::string p = g_internal_cache + "/DoorstopShim.dll";
+              FILE* sf = fopen(p.c_str(), "wb");
+              if (!sf) { debug_log("shim_write_fail errno=" + std::to_string(errno)); return ""; }
+              size_t w = fwrite(g_shim_dll, 1, g_shim_dll_len, sf);
+              fclose(sf);
+              if (w != g_shim_dll_len) { debug_log("shim_write_incomplete=" + std::to_string(w)); return ""; }
+              debug_log("shim_write=OK bytes=" + std::to_string(g_shim_dll_len));
+              return p;
+          }
+
+          static void init_dotnet_jni(JavaVM* vm) {
+              const char* libs[] = {
+                  "libSystem.Native.so",
+                  "libSystem.IO.Compression.Native.so",
+                  "libSystem.Globalization.Native.so",
+                  "libSystem.Security.Cryptography.Native.Android.so"
+              };
+              JNIEnv* env = nullptr;
+              vm->GetEnv((void**)&env, JNI_VERSION_1_6);
+              for (const char* lib : libs) {
+                  void* h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
+                  if (!h) { debug_log(std::string("dlopen_dotnet_fail=") + lib + " " + dlerror()); continue; }
+                  auto on_load = (JNI_OnLoad_fn)dlsym(h, "JNI_OnLoad");
+                  if (on_load) {
+                      on_load(vm, nullptr);
+                      if (env && env->ExceptionCheck()) env->ExceptionClear();
+                      debug_log(std::string("JNI_OnLoad=OK ") + lib);
+                  }
+              }
+          }
+
+          static void start_coreclr() {
+              chdir(g_files_dir.c_str());
+              if (g_redirect_log) {
+                  freopen((g_files_dir + "/doorstop_stdout.log").c_str(), "w", stdout);
+                  freopen((g_files_dir + "/doorstop_stderr.log").c_str(), "w", stderr);
+              }
+              std::string corlib_full = g_files_dir + "/" + g_corlib_dir;
+              std::string target_full = g_files_dir + "/" + g_target_assembly;
+              std::string target_dir = target_full.substr(0, target_full.find_last_of('/'));
+              std::string proc_path = g_files_dir + "/AmongUs";
+              std::string search_dirs = corlib_full + ":" + target_dir;
+
+              setenv("DOORSTOP_INITIALIZED", "TRUE", 1);
+              setenv("DOORSTOP_INVOKE_DLL_PATH", target_full.c_str(), 1);
+              setenv("DOORSTOP_MANAGED_FOLDER_DIR", corlib_full.c_str(), 1);
+              setenv("DOORSTOP_CORLIB_OVERRIDE_DIR", corlib_full.c_str(), 1);
+              setenv("DOORSTOP_PROCESS_PATH", proc_path.c_str(), 1);
+              setenv("DOORSTOP_DLL_SEARCH_DIRS", search_dirs.c_str(), 1);
+              setenv("DOORSTOP_FILES_DIR", g_files_dir.c_str(), 1);
+              setenv("DOORSTOP_MONO_DEBUG_ENABLED", "FALSE", 1);
+              setenv("DOORSTOP_MONO_DEBUG_SUSPEND", "FALSE", 1);
+              setenv("DOORSTOP_MONO_DEBUG_ADDRESS", "127.0.0.1:10000", 1);
+
+              void* coreclr = dlopen(g_coreclr_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+              if (!coreclr) { debug_log(std::string("coreclr_dlopen_fail=") + dlerror()); return; }
+              auto init_fn = (coreclr_initialize_fn)dlsym(coreclr, "coreclr_initialize");
+              auto delegate_fn = (coreclr_create_delegate_fn)dlsym(coreclr, "coreclr_create_delegate");
+              if (!init_fn || !delegate_fn) { debug_log("coreclr_missing_symbols"); return; }
+
+              std::string tpa;
+              collect_dlls(corlib_full, tpa);
+              collect_dlls(target_dir, tpa);
+              if (!g_shim_path.empty()) {
+                  if (!tpa.empty()) tpa += ":";
+                  tpa += g_shim_path;
+                  search_dirs += ":" + g_internal_cache;
+              }
+
+              const char* keys[] = { "TRUSTED_PLATFORM_ASSEMBLIES", "APP_PATHS", "NATIVE_DLL_SEARCH_DIRECTORIES" };
+              const char* vals[] = { tpa.c_str(), search_dirs.c_str(), search_dirs.c_str() };
+              void* host = nullptr;
+              unsigned int domain_id = 0;
+              int rc = init_fn(target_full.c_str(), "DoorstopDomain", 3, keys, vals, &host, &domain_id);
+              if (rc < 0) { debug_log("coreclr_initialize_fail=" + std::to_string(rc)); return; }
+
+              doorstop_start_fn start_fn = nullptr;
+              if (!g_shim_path.empty()) {
+                  rc = delegate_fn(host, domain_id, "DoorstopShim", "DoorstopShim.Entry", "Start", (void**)&start_fn);
+                  if (rc < 0 || !start_fn) { debug_log("shim_delegate_fail=" + std::to_string(rc)); start_fn = nullptr; }
+              }
+              if (!start_fn) {
+                  std::string asm_name = g_target_assembly.substr(g_target_assembly.find_last_of('/') + 1);
+                  if (asm_name.size() > 4) asm_name = asm_name.substr(0, asm_name.size() - 4);
+                  rc = delegate_fn(host, domain_id, asm_name.c_str(), "Doorstop.Entrypoint", "Start", (void**)&start_fn);
+                  if (rc < 0 || !start_fn) { debug_log("coreclr_delegate_fail=" + std::to_string(rc)); return; }
+              }
+              debug_log("invoking_start");
+              start_fn();
+          }
+
+          static int hook_il2cpp_init(const char* domain_name) {
+              int rc = orig_il2cpp_init(domain_name);
+              if (!coreclr_started) {
+                  coreclr_started = true;
+                  void* dom = g_il2cpp_domain_get ? g_il2cpp_domain_get() : nullptr;
+                  char msg[256];
+                  snprintf(msg, sizeof(msg), "hook_il2cpp_init domain=%s rc=%d il2cpp_domain=%p", domain_name ? domain_name : "null", rc, dom);
+                  debug_log(msg);
+                  start_coreclr();
+              }
+              return rc;
+          }
+
+          extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+              char pkg[256] = {0};
+              FILE* f = fopen("/proc/self/cmdline", "r");
+              if (f) { fread(pkg, 1, sizeof(pkg) - 1, f); fclose(f); }
+              g_pkg = std::string(pkg);
+              g_files_dir = std::string("/storage/emulated/0/Android/data/") + g_pkg + "/files";
+              debug_log("build=v7 pkg=" + g_pkg + " uid=" + std::to_string(getuid()), true);
+
+              parse_config(g_files_dir + "/doorstop_config.ini");
+              if (!g_enabled) { debug_log("disabled_by_config"); return JNI_VERSION_1_6; }
+
+              setup_temp_dir();
+              init_dotnet_jni(vm);
+              g_shim_path = write_shim_dll();
+
               void* dobby = dlopen("libdobby.so", RTLD_NOW);
-              if (!dobby) {
-                  debug_log(std::string("dobby_dlopen_fail=") + dlerror());
-                  return JNI_VERSION_1_6;
-              }
+              if (!dobby) { debug_log(std::string("dobby_dlopen_fail=") + dlerror()); return JNI_VERSION_1_6; }
               auto pDobbyHook = (DobbyHook_fn)dlsym(dobby, "DobbyHook");
-              if (!pDobbyHook) {
-                  debug_log("dobby_sym_fail");
-                  return JNI_VERSION_1_6;
-              }
+              if (!pDobbyHook) { debug_log("dobby_sym_fail"); return JNI_VERSION_1_6; }
 
               void* il2cpp = dlopen("libil2cpp.so", RTLD_NOW | RTLD_GLOBAL);
-              if (!il2cpp) {
-                  debug_log(std::string("il2cpp_dlopen_fail=") + dlerror());
-                  return JNI_VERSION_1_6;
-              }
-
+              if (!il2cpp) { debug_log(std::string("il2cpp_dlopen_fail=") + dlerror()); return JNI_VERSION_1_6; }
               void* sym_init = dlsym(il2cpp, "il2cpp_init");
               g_il2cpp_domain_get = (il2cpp_domain_get_fn)dlsym(il2cpp, "il2cpp_domain_get");
-              if (!sym_init) {
-                  debug_log("il2cpp_init_sym_fail");
-                  return JNI_VERSION_1_6;
-              }
+              if (!sym_init) { debug_log("il2cpp_init_sym_fail"); return JNI_VERSION_1_6; }
 
               Dl_info info;
               if (dladdr(sym_init, &info)) {
@@ -302,8 +367,7 @@ jobs:
                       coff = (unsigned long)((base + 0x1b21004) - (uintptr_t)cinfo.dli_saddr);
                   }
                   char buf[256];
-                  snprintf(buf, sizeof(buf), "il2cpp_init_off=0x%lx crash_0x1b21004=%s+0x%lx",
-                           (unsigned long)((uintptr_t)sym_init - base), cname, coff);
+                  snprintf(buf, sizeof(buf), "il2cpp_init_off=0x%lx crash_0x1b21004=%s+0x%lx", (unsigned long)((uintptr_t)sym_init - base), cname, coff);
                   debug_log(buf);
               }
 
