@@ -453,4 +453,62 @@ jobs:
               std::string proc_path = g_files_dir + "/AmongUs";
               std::string search_dirs = corlib_full + ":" + target_dir;
 
-              setenv("DOORSTOP_I
+              setenv("DOORSTOP_INITIALIZED", "TRUE", 1);
+              setenv("DOORSTOP_INVOKE_DLL_PATH", target_full.c_str(), 1);
+              setenv("DOORSTOP_MANAGED_FOLDER_DIR", corlib_full.c_str(), 1);
+              setenv("DOORSTOP_CORLIB_OVERRIDE_DIR", corlib_full.c_str(), 1);
+              setenv("DOORSTOP_PROCESS_PATH", proc_path.c_str(), 1);
+              setenv("DOORSTOP_DLL_SEARCH_DIRS", search_dirs.c_str(), 1);
+              setenv("DOORSTOP_FILES_DIR", g_files_dir.c_str(), 1);
+              setenv("DOORSTOP_MONO_DEBUG_ENABLED", "FALSE", 1);
+              setenv("DOORSTOP_MONO_DEBUG_SUSPEND", "FALSE", 1);
+              setenv("DOORSTOP_MONO_DEBUG_ADDRESS", "127.0.0.1:10000", 1);
+
+              void* dobby = dlopen("libdobby.so", RTLD_NOW | RTLD_GLOBAL);
+              if (!dobby) {
+                  debug_log(std::string("dobby_dlopen_fail=") + dlerror());
+                  return JNI_VERSION_1_6;
+              }
+              auto pDobbyHook = (DobbyHook_fn)dlsym(dobby, "DobbyHook");
+              if (!pDobbyHook) {
+                  debug_log("dobby_symbol_missing");
+                  return JNI_VERSION_1_6;
+              }
+              debug_log("dobby=OK");
+
+              void* il2cpp = dlopen("libil2cpp.so", RTLD_NOW | RTLD_GLOBAL);
+              if (!il2cpp) {
+                  debug_log(std::string("il2cpp_dlopen_fail=") + dlerror());
+                  return JNI_VERSION_1_6;
+              }
+              debug_log("il2cpp_dlopen=OK");
+
+              void* sym_init = dlsym(il2cpp, "il2cpp_init");
+              void* sym_init16 = dlsym(il2cpp, "il2cpp_init_utf16");
+              debug_log("sym_init=" + std::string(sym_init ? "FOUND" : "NULL") + " sym_init16=" + std::string(sym_init16 ? "FOUND" : "NULL"));
+
+              if (sym_init) {
+                  int hrc = pDobbyHook(sym_init, (void*)hook_il2cpp_init, (void**)&orig_il2cpp_init);
+                  debug_log("hook_il2cpp_init rc=" + std::to_string(hrc));
+              } else if (sym_init16) {
+                  int hrc = pDobbyHook(sym_init16, (void*)hook_il2cpp_init_utf16, (void**)&orig_il2cpp_init_utf16);
+                  debug_log("hook_il2cpp_init_utf16 rc=" + std::to_string(hrc));
+              } else {
+                  debug_log("no_il2cpp_init_symbol");
+              }
+
+              return JNI_VERSION_1_6;
+          }
+          EOF
+
+      - name: Compile libdoorstop.so (arm64-v8a)
+        run: |
+          CLANG="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
+          "$CLANG" -shared -fPIC -O2 -std=c++17 android_doorstop.cpp -I. -o libdoorstop.so -llog -ldl
+
+      - name: Upload libdoorstop.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: libdoorstop-arm64
+          path: libdoorstop.so
+          
