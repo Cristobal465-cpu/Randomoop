@@ -1,0 +1,37 @@
+name: Build libstarlight.so shim
+
+on:
+  push:
+    paths:
+      - 'starlight_shim/**'
+      - '.github/workflows/build_starlight_shim.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compilar libstarlight.so (arm64-v8a)
+        run: |
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$NDK_DIR" ]; then
+            LATEST=$(ls -1 "$ANDROID_HOME/ndk" | sort -V | tail -n 1)
+            NDK_DIR="$ANDROID_HOME/ndk/$LATEST"
+          fi
+          CLANG="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          mkdir -p out
+          "$CLANG" -shared -fPIC -O2 \
+            -Wl,-soname,libstarlight.so \
+            -Wl,-z,max-page-size=16384 \
+            starlight_shim/starlight_shim.c \
+            -o out/libstarlight.so \
+            -llog -ldl
+          ls -la out/libstarlight.so
+
+      - name: Subir artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: libstarlight-arm64
+          path: out/libstarlight.so
