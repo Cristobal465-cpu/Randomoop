@@ -9,6 +9,9 @@ jobs:
   build-android:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v4
         with:
@@ -17,6 +20,12 @@ jobs:
       - name: Build DoorstopShim.dll and embed header
         run: |
           mkdir -p shim
+          if [ ! -f shim/ChainloaderTrigger.cs ]; then
+            echo "ERROR: No se encontro shim/ChainloaderTrigger.cs en el repo"
+            ls -la shim/
+            exit 1
+          fi
+
           cat << 'EOF' > shim/DoorstopShim.csproj
           <Project Sdk="Microsoft.NET.Sdk">
             <PropertyGroup>
@@ -116,6 +125,10 @@ jobs:
                           if (startMethod == null) { Log("Doorstop.Entrypoint.Start_not_found"); return; }
                           startMethod.Invoke(null, null);
                           Log("Doorstop_Entrypoint_Start=RETURNED");
+
+                          Log("calling_ChainloaderTrigger_Run");
+                          ChainloaderTrigger.Run();
+                          Log("ChainloaderTrigger_Run=RETURNED");
                       }
                       catch (Exception ex) { Log("entrypoint_exception=" + ex); }
                   }
@@ -336,7 +349,7 @@ jobs:
               if (f) { fread(pkg, 1, sizeof(pkg) - 1, f); fclose(f); }
               g_pkg = std::string(pkg);
               g_files_dir = std::string("/storage/emulated/0/Android/data/") + g_pkg + "/files";
-              debug_log("build=v7 pkg=" + g_pkg + " uid=" + std::to_string(getuid()), true);
+              debug_log("build=v8 pkg=" + g_pkg + " uid=" + std::to_string(getuid()), true);
 
               parse_config(g_files_dir + "/doorstop_config.ini");
               if (!g_enabled) { debug_log("disabled_by_config"); return JNI_VERSION_1_6; }
@@ -344,6 +357,10 @@ jobs:
               setup_temp_dir();
               init_dotnet_jni(vm);
               g_shim_path = write_shim_dll();
+
+              void* starlight = dlopen("libstarlight.so", RTLD_NOW | RTLD_GLOBAL);
+              if (!starlight) debug_log(std::string("starlight_dlopen_fail=") + dlerror());
+              else debug_log("starlight_dlopen=OK");
 
               void* dobby = dlopen("libdobby.so", RTLD_NOW);
               if (!dobby) { debug_log(std::string("dobby_dlopen_fail=") + dlerror()); return JNI_VERSION_1_6; }
